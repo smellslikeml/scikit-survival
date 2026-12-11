@@ -8,9 +8,11 @@ import pytest
 
 from sksurv.datasets import load_bmt, load_cgvhd
 from sksurv.nonparametric import (
+    BorrowedSurvivalFunctionEstimator,
     CensoringDistributionEstimator,
     SurvivalFunctionEstimator,
     cumulative_incidence_competing_risks,
+    kaplan_meier_borrowed_estimator,
     kaplan_meier_estimator,
     nelson_aalen_estimator,
 )
@@ -6751,3 +6753,233 @@ class TestCumIncCompetingRisks:
         msg = f"{var_type=} must be one of 'Aalen', 'Dinse', or 'Dinse_Approx'."
         with pytest.raises(ValueError, match=msg):
             cumulative_incidence_competing_risks(event, time, conf_level=0.95, conf_type="log-log", var_type=var_type)
+
+
+class ConstantTimePredictor:
+    """Uninformative event-time predictor: predicts the same time for everybody."""
+
+    def predict(self, X):
+        return np.full(X.shape[0], 15.0)
+
+
+class CovariatePredictor:
+    """Informative event-time predictor: reads the true event time off the first covariate."""
+
+    def predict(self, X):
+        return X[:, 0]
+
+
+def _make_censored_survival_data(seed, n_samples=100, n_borrowed=400, hazard=0.1):
+    """Draw trial and out-of-trial data with known ground truth (exponential survival)."""
+    rng = np.random.default_rng(seed)
+    true_time = rng.exponential(1.0 / hazard, size=n_samples)
+    censor_time = rng.uniform(0.0, 60.0, size=n_samples)
+    time = np.minimum(true_time, censor_time)
+    event = true_time <= censor_time
+    # the first covariate is a noisy copy of the true event time
+    covariates = true_time[:, np.newaxis] + rng.normal(scale=0.25, size=(n_samples, 1))
+    borrowed_true = rng.exponential(1.0 / hazard, size=n_borrowed)
+    borrowed_covariates = borrowed_true[:, np.newaxis] + rng.normal(scale=0.25, size=(n_borrowed, 1))
+    return event, time, covariates, borrowed_covariates
+
+
+def _evaluate_step(unique_time, prob_survival, query):
+    """Evaluate a step function given at unique time points at each query time."""
+    idx = np.clip(np.searchsorted(unique_time, query, side="right") - 1, 0, None)
+    return prob_survival[idx]
+
+
+class TestKaplanMeierBorrowed:
+    @staticmethod
+    def test_uninformative_predictor_reduces_to_kaplan_meier(random_survival_data):
+        event = random_survival_data["event"]
+        time = random_survival_data["time"]
+        x = np.arange(len(time), dtype=float).reshape(-1, 1)
+        x_borrowed = np.arange(20, dtype=float).reshape(-1, 1) + 10.0
+
+        time_km, prob_km = kaplan_meier_estimator(event, time)
+        time_b, prob_b, n_effective = kaplan_meier_borrowed_estimator(
+            event, time, x, ConstantTimePredictor(), x_borrowed
+        )
+
+        assert_array_equal(time_b, time_km)
+        assert_array_almost_equal(prob_b, prob_km)
+        assert n_effective == pytest.approx(len(time))
+
+    @staticmethod
+    def test_zero_reliability_reduces_to_kaplan_meier(random_survival_data):
+        event = random_survival_data["event"]
+        time = random_survival_data["time"]
+        x_borrowed = np.arange(20, dtype=float).reshape(-1, 1) + 10.0
+
+        time_km, prob_km = kaplan_meier_estimator(event, time)
+        time_b, prob_b, n_effective = kaplan_meier_borrowed_estimator(
+            event, time, reliability=0.0, predictor=CovariatePredictor(), borrowed_covariates=x_borrowed
+        )
+
+        assert_array_equal(time_b, time_km)
+        assert_array_almost_equal(prob_b, prob_km)
+        assert n_effective == pytest.approx(len(time))
+
+    @staticmethod
+    def test_time_min_matches_kaplan_meier(random_survival_data):
+        event = random_survival_data["event"]
+        time = random_survival_data["time"]
+        x = np.arange(len(time), dtype=float).reshape(-1, 1)
+        x_borrowed = np.arange(20, dtype=float).reshape(-1, 1) + 10.0
+
+        time_km, prob_km = kaplan_meier_estimator(event, time, time_min=0.3)
+        time_b, prob_b, _ = kaplan_meier_borrowed_estimator(
+            event, time, x, ConstantTimePredictor(), x_borrowed, time_min=0.3
+        )
+
+        assert_array_equal(time_b, time_km)
+        assert_array_almost_equal(prob_b, prob_km)
+
+    @staticmethod
+    @pytest.mark.parametrize("seed", range(8))
+    def test_informative_predictor_increases_effective_sample_size(seed):
+        event, time, x, x_borrowed = _make_censored_survival_data(seed)
+
+        _, _, n_effective = kaplan_meier_borrowed_estimator(event, time, x, CovariatePredictor(), x_borrowed)
+
+        assert n_effective > len(time)
+
+    @staticmethod
+    def test_informative_predictor_reduces_error_toward_ground_truth():
+        hazard = 0.1
+        query = np.linspace(1.0, 30.0, num=50)
+        truth = np.exp(-hazard * query)
+        sq_error_km = 0.0
+        sq_error_borrowed = 0.0
+        for seed in range(16):
+            event, time, x, x_borrowed = _make_censored_survival_data(seed)
+
+            time_km, prob_km = kaplan_meier_estimator(event, time)
+            time_b, prob_b, _ = kaplan_meier_borrowed_estimator(event, time, x, CovariatePredictor(), x_borrowed)
+
+            sq_error_km += np.mean((_evaluate_step(time_km, prob_km, query) - truth) ** 2)
+            sq_error_borrowed += np.mean((_evaluate_step(time_b, prob_b, query) - truth) ** 2)
+
+        assert sq_error_borrowed < sq_error_km
+
+    @staticmethod
+    def test_censored_data():
+        event, time, x, x_borrowed = _make_censored_survival_data(seed=42, n_samples=60, n_borrowed=100)
+
+        uniq_time, prob_survival, n_effective = kaplan_meier_borrowed_estimator(
+            event, time, x, CovariatePredictor(), x_borrowed
+        )
+
+        assert prob_survival.shape == uniq_time.shape
+        assert np.all(np.diff(prob_survival) <= 0)
+        assert np.all((prob_survival >= 0.0) & (prob_survival <= 1.0))
+        assert n_effective > 0
+
+    @staticmethod
+    def test_all_censored():
+        time = np.arange(1.0, 11.0)
+        event = np.zeros(10, dtype=bool)
+        x = np.arange(10, dtype=float).reshape(-1, 1)
+        x_borrowed = np.arange(5, dtype=float).reshape(-1, 1)
+
+        time_km, prob_km = kaplan_meier_estimator(event, time)
+        time_b, prob_b, _ = kaplan_meier_borrowed_estimator(event, time, x, ConstantTimePredictor(), x_borrowed)
+
+        assert_array_equal(time_b, time_km)
+        assert_array_almost_equal(prob_b, prob_km)
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "kwargs,match",
+        [
+            ({"borrowed_covariates": np.ones((5, 1)), "covariates": np.ones((5, 1))}, "predictor must be"),
+            ({"predictor": CovariatePredictor(), "covariates": np.ones((5, 1))}, "borrowed_covariates"),
+            (
+                {"predictor": CovariatePredictor(), "borrowed_covariates": np.ones((5, 1))},
+                "reliability cannot be estimated",
+            ),
+        ],
+    )
+    def test_missing_inputs(random_survival_data, kwargs, match):
+        event = random_survival_data["event"]
+        time = random_survival_data["time"]
+        with pytest.raises(ValueError, match=match):
+            kaplan_meier_borrowed_estimator(event, time, **kwargs)
+
+    @staticmethod
+    @pytest.mark.parametrize("reliability", [-0.1, 1.5, np.nan, np.inf, "high"])
+    def test_invalid_reliability(random_survival_data, reliability):
+        event = random_survival_data["event"]
+        time = random_survival_data["time"]
+        with pytest.raises(ValueError, match=r"reliability must be a float in the range \[0\.0, 1\.0\]"):
+            kaplan_meier_borrowed_estimator(
+                event,
+                time,
+                predictor=CovariatePredictor(),
+                borrowed_covariates=np.ones((5, 1)),
+                reliability=reliability,
+            )
+
+    @staticmethod
+    def test_explicit_reliability_ignores_covariates(random_survival_data):
+        event = random_survival_data["event"]
+        time = random_survival_data["time"]
+        x_borrowed = np.arange(20, dtype=float).reshape(-1, 1) + 5.0
+
+        time_a, prob_a, n_a = kaplan_meier_borrowed_estimator(
+            event, time, reliability=0.5, predictor=CovariatePredictor(), borrowed_covariates=x_borrowed
+        )
+        time_b, prob_b, n_b = kaplan_meier_borrowed_estimator(
+            event,
+            time,
+            covariates=np.arange(len(time), dtype=float).reshape(-1, 1),
+            predictor=CovariatePredictor(),
+            borrowed_covariates=x_borrowed,
+            reliability=0.5,
+        )
+
+        assert_array_equal(time_a, time_b)
+        assert_array_almost_equal(prob_a, prob_b)
+        assert n_a == pytest.approx(n_b)
+        assert n_a > len(time)
+
+
+class TestBorrowedSurvivalFunctionEstimator:
+    @staticmethod
+    def test_fit_predict_matches_function():
+        event, time, x, x_borrowed = _make_censored_survival_data(seed=7, n_samples=40, n_borrowed=80)
+        y = Surv.from_arrays(event, time)
+
+        est = BorrowedSurvivalFunctionEstimator().fit(
+            y, covariates=x, predictor=CovariatePredictor(), borrowed_covariates=x_borrowed
+        )
+        uniq_time, prob_survival, n_effective = kaplan_meier_borrowed_estimator(
+            event, time, x, CovariatePredictor(), x_borrowed
+        )
+
+        assert_array_equal(est.unique_time_[1:], uniq_time)
+        assert_array_almost_equal(est.prob_[1:], prob_survival)
+        assert est.n_effective_ == pytest.approx(n_effective)
+        assert est.n_effective_ > len(time)
+
+        proba = est.predict_proba(uniq_time)
+        assert_array_almost_equal(proba, prob_survival)
+        # between two observed times, the estimate at the earlier time applies
+        midpoint = (uniq_time[2] + uniq_time[3]) / 2
+        assert_array_almost_equal(est.predict_proba([uniq_time[2], midpoint]), [prob_survival[2], prob_survival[2]])
+
+    @staticmethod
+    def test_conf_type_not_implemented(random_survival_data):
+        est = BorrowedSurvivalFunctionEstimator(conf_type="log-log")
+        with pytest.raises(NotImplementedError, match="Confidence intervals"):
+            est.fit(
+                random_survival_data,
+                covariates=np.ones((10, 1)),
+                predictor=ConstantTimePredictor(),
+                borrowed_covariates=np.ones((5, 1)),
+            )
+
+    @staticmethod
+    def test_inherited_from_survival_function_estimator():
+        assert issubclass(BorrowedSurvivalFunctionEstimator, SurvivalFunctionEstimator)

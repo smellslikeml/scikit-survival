@@ -22,10 +22,13 @@ from sklearn.base import BaseEstimator
 from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.validation import check_array, check_consistent_length, check_is_fitted
 
+from .exceptions import NoComparablePairException
 from .util import check_y_survival
 
 __all__ = [
+    "BorrowedSurvivalFunctionEstimator",
     "CensoringDistributionEstimator",
+    "kaplan_meier_borrowed_estimator",
     "kaplan_meier_estimator",
     "nelson_aalen_estimator",
     "ipc_weights",
@@ -403,6 +406,314 @@ def kaplan_meier_estimator(
     return uniq_times, prob_survival, ci
 
 
+def _compute_counts_borrowed(time, event, borrow_time, borrow_weight):
+    """
+    Compute weighted at-risk and event counts from trial samples plus borrowed pseudo samples.
+
+    Trial samples contribute their observed event indicator with weight one.
+    Borrowed pseudo samples correspond to out-of-trial individuals whose event
+    time is unknown; their predicted event time is treated as the observed event
+    time and they contribute with the given weight.
+
+    Parameters
+    ----------
+    time : ndarray, shape = (n_samples,)
+        Time of event or censoring of the trial samples.
+
+    event : ndarray, shape = (n_samples,), dtype=bool
+        Boolean event indicator of the trial samples.
+
+    borrow_time : ndarray, shape = (n_borrowed,)
+        Predicted event times of out-of-trial individuals.
+
+    borrow_weight : ndarray, shape = (n_borrowed,)
+        Weight of each out-of-trial individual.
+
+    Returns
+    -------
+    times : ndarray
+        Unique time points.
+
+    n_events : ndarray
+        Weighted number of events at each time point.
+
+    n_at_risk : ndarray
+        Weighted number of samples that have not been censored
+        or have not had an event at each time point.
+    """
+    pooled_time = np.concatenate((time, borrow_time))
+    pooled_event = np.concatenate((event.astype(float), np.ones(borrow_time.shape[0])))
+    pooled_weight = np.concatenate((np.ones(time.shape[0]), borrow_weight))
+
+    order = np.argsort(pooled_time, kind="mergesort")
+    sorted_time = pooled_time[order]
+    cum_weight = np.cumsum(pooled_weight[order])
+
+    uniq_times = np.unique(pooled_time)
+
+    # at-risk are the samples still under observation at the unique time point,
+    # including those with an event or censoring at that time
+    idx = np.searchsorted(sorted_time, uniq_times, side="left")
+    cum_before = np.r_[0.0, cum_weight][idx]
+    n_at_risk = cum_weight[-1] - cum_before
+
+    # pseudo samples are treated as uncensored, hence pooled_event is 1 for them
+    idx_time = np.searchsorted(uniq_times, pooled_time)
+    n_events = np.bincount(idx_time, weights=pooled_weight * pooled_event, minlength=uniq_times.shape[0])
+
+    return uniq_times, n_events, n_at_risk
+
+
+def _estimate_reliability(event, time, covariates, predictor):
+    """
+    Map agreement between predicted and observed event times to a reliability in [0, 1].
+
+    The concordance index between the (negated) predicted event times and the
+    observed survival times is mapped from [0.5, 1] to [0, 1] by
+    ``2 * cindex - 1``. An uninformative predictor yields 0.5 and therefore
+    a reliability of 0.
+
+    Parameters
+    ----------
+    event : ndarray, shape = (n_samples,)
+        Boolean event indicator.
+
+    time : ndarray, shape = (n_samples,)
+        Time of event or censoring.
+
+    covariates : array-like, shape = (n_samples, n_features)
+        Covariates of the trial individuals.
+
+    predictor : object
+        Fitted event-time predictor exposing a ``predict`` method.
+
+    Returns
+    -------
+    float
+        Reliability of the predictor in the range [0, 1].
+    """
+    # imported here to avoid a circular import: sksurv.metrics imports from this module
+    from .metrics import concordance_index_censored
+
+    pred_time = check_array(predictor.predict(covariates), ensure_2d=False, dtype=float, estimator=predictor)
+    check_consistent_length(pred_time, time)
+
+    if not event.any():
+        # concordance is undefined without any event; nothing to borrow
+        return 0.0
+
+    try:
+        cindex = concordance_index_censored(event, time, -pred_time)[0]
+    except NoComparablePairException:
+        return 0.0
+
+    return min(1.0, max(0.0, 2.0 * cindex - 1.0))
+
+
+def kaplan_meier_borrowed_estimator(
+    event,
+    time_exit,
+    covariates=None,
+    predictor=None,
+    borrowed_covariates=None,
+    reliability=None,
+    time_min=None,
+):
+    """
+    Compute the covariate-borrowed Kaplan-Meier estimate of the survival function.
+
+    Augments the Kaplan-Meier estimator with event-time predictions of
+    out-of-trial individuals, i.e. individuals from the population from which
+    the trial samples are drawn, for whom only covariates are observed.
+    Predicted event times enter the Kaplan-Meier product as weighted pseudo
+    samples, increasing the effective sample size. The total weight of the
+    pseudo samples is governed by an estimated or user-supplied `reliability`:
+    an uninformative predictor yields a reliability of zero, in which case the
+    estimator reduces exactly to :func:`kaplan_meier_estimator`.
+
+    The construction follows the general idea of [1]_, where predictions of a
+    fitted event-time model augment the at-risk and event counts of the
+    Kaplan-Meier estimator, with the effective sample size boost increasing
+    with the accuracy of the predictions.
+
+    .. note::
+        This port is validated only on synthetic data (see
+        ``tests/test_nonparametric.py``); the claims in [1]_ are the paper's
+        and no comparative performance statement is made about this
+        implementation.
+
+    Parameters
+    ----------
+    event : array-like, shape = (n_samples,)
+        A boolean array where ``True`` indicates an event and ``False`` indicates
+        right-censoring.
+
+    time_exit : array-like, shape = (n_samples,)
+        Time of event or censoring.
+
+    covariates : array-like, shape = (n_samples, n_features), optional
+        Covariates of the trial individuals. Required to estimate `reliability`;
+        may be omitted if `reliability` is provided directly.
+
+    predictor : object, optional
+        A fitted event-time predictor exposing a scikit-learn style ``predict``
+        method that returns one predicted event time per sample.
+        The predictor is *not* fitted by this estimator.
+
+    borrowed_covariates : array-like, shape = (n_borrowed, n_features), optional
+        Covariates of out-of-trial individuals whose predicted event times
+        augment the estimate.
+
+    reliability : float, optional
+        Agreement between predicted and observed event times in the range
+        [0.0, 1.0]. Each out-of-trial individual enters with weight
+        ``reliability ** 2``. If None, reliability is estimated from the
+        concordance between `predictor` predictions on `covariates` and the
+        observed survival times (see Notes).
+
+    time_min : float, optional
+        Compute estimator conditional on survival at least up to
+        the specified time.
+
+    Returns
+    -------
+    time : ndarray, shape = (n_times,)
+        Unique times.
+
+    prob_survival : ndarray, shape = (n_times,)
+        Survival probability at each unique time point.
+
+    n_effective : float
+        Effective sample size of the weighted sample underlying the estimate,
+        computed as :math:`(\\sum_i w_i)^2 / \\sum_i w_i^2`. It equals the
+        number of trial samples if no information is borrowed and increases
+        with the number of out-of-trial individuals and the reliability of
+        `predictor`.
+
+    See Also
+    --------
+    sksurv.nonparametric.kaplan_meier_estimator
+        Covariate-free Kaplan-Meier estimator.
+
+    sksurv.nonparametric.BorrowedSurvivalFunctionEstimator
+        Estimator API of the covariate-borrowed Kaplan-Meier estimator.
+
+    Notes
+    -----
+    Neither the trial samples nor the out-of-trial pseudo samples are
+    covariate-free in this estimator: it is the only estimator in this module
+    that incorporates covariate information into a nonparametric survival
+    estimate.
+
+    The following details are implementation choices of this port that the
+    description in [1]_ does not pin down:
+
+    - reliability is estimated as :math:`2 \\hat{c} - 1`, where
+      :math:`\\hat{c}` is the concordance index of the negated predicted event
+      times against the observed trial times
+      (:func:`sksurv.metrics.concordance_index_censored`); predictions for
+      censored observations may be biased low, because their event time was
+      never observed.
+    - predicted event times of out-of-trial individuals are treated as exact
+      event times (point imputation), which understates the uncertainty about
+      their true outcome.
+    - the weight of each pseudo sample is ``reliability ** 2``, mirroring that
+      the effective sample size boost scales with the squared accuracy of the
+      predictions.
+    - confidence intervals are not provided, as the variance of the augmented
+      estimator is not derived here.
+
+    Derived quantities such as the median event time or the restricted mean
+    survival time can be obtained from the returned survival function.
+
+    References
+    ----------
+    .. [1] "A reliable AI-powered Kaplan-Meier estimator". arXiv:2612.17321.
+
+    Examples
+    --------
+    Borrowing information from the predictions of a perfect event-time model:
+
+    >>> import numpy as np
+    >>> from sksurv.nonparametric import kaplan_meier_borrowed_estimator
+    >>>
+    >>> class OraclePredictor:
+    ...     def predict(self, X):
+    ...         return X[:, 0]
+    >>>
+    >>> rng = np.random.default_rng(3)
+    >>> true_time = rng.exponential(scale=10.0, size=40)
+    >>> covariates = true_time[:, np.newaxis]
+    >>> censoring_time = rng.uniform(0.0, 30.0, size=40)
+    >>> time = np.minimum(true_time, censoring_time)
+    >>> event = true_time <= censoring_time
+    >>> borrowed_covariates = rng.exponential(scale=10.0, size=120)[:, np.newaxis]
+    >>>
+    >>> uniq_time, prob_surv, n_effective = kaplan_meier_borrowed_estimator(
+    ...     event, time, covariates, OraclePredictor(), borrowed_covariates
+    ... )
+    >>> round(float(n_effective), 6)
+    160.0
+    >>> np.round(prob_surv[-3:], 6)
+    array([0.015145, 0.007572, 0.      ])
+    """
+    event, time_exit = check_y_survival(event, time_exit, allow_all_censored=True)
+    check_consistent_length(event, time_exit)
+
+    if predictor is None:
+        raise ValueError("predictor must be a fitted event-time predictor exposing a predict method")
+    if borrowed_covariates is None:
+        raise ValueError("borrowed_covariates with covariates of out-of-trial individuals must be provided")
+    if reliability is None and covariates is None:
+        raise ValueError(
+            "reliability cannot be estimated without covariates of the trial individuals; "
+            "pass covariates or specify reliability directly"
+        )
+    if covariates is not None:
+        check_consistent_length(event, covariates)
+
+    if reliability is None:
+        reliability = _estimate_reliability(event, time_exit, covariates, predictor)
+    elif (
+        not isinstance(reliability, numbers.Real)
+        or not np.isfinite(reliability)
+        or reliability < 0
+        or reliability > 1.0
+    ):
+        raise ValueError(f"reliability must be a float in the range [0.0, 1.0], but was {reliability!r}")
+
+    borrow_time = check_array(predictor.predict(borrowed_covariates), ensure_2d=False, dtype=float, estimator=predictor)
+    borrow_weight = reliability**2 * np.ones(borrow_time.shape[0])
+    # drop pseudo samples with zero weight, so the grid of unique times only
+    # changes if information is actually borrowed
+    mask = borrow_weight > 0
+    borrow_time = borrow_time[mask]
+    borrow_weight = borrow_weight[mask]
+
+    uniq_times, n_events, n_at_risk = _compute_counts_borrowed(time_exit, event, borrow_time, borrow_weight)
+
+    # account for 0/0 = nan
+    ratio = np.divide(
+        n_events,
+        n_at_risk,
+        out=np.zeros(uniq_times.shape[0], dtype=float),
+        where=n_events != 0,
+    )
+    values = 1.0 - ratio
+
+    if time_min is not None:
+        mask = uniq_times >= time_min
+        uniq_times = np.compress(mask, uniq_times)
+        values = np.compress(mask, values)
+
+    prob_survival = np.cumprod(values)
+
+    pooled_weight = np.r_[np.ones(time_exit.shape[0]), borrow_weight]
+    n_effective = pooled_weight.sum() ** 2 / np.square(pooled_weight).sum()
+
+    return uniq_times, prob_survival, n_effective
+
+
 def nelson_aalen_estimator(event, time):
     """
     Compute the Nelson-Aalen estimate of the cumulative hazard function.
@@ -637,6 +948,103 @@ class SurvivalFunctionEstimator(BaseEstimator):
         ci[:, extends] = np.nan
         ci[:, valid] = self.conf_int_[:, idx]
         return Shat, ci
+
+
+class BorrowedSurvivalFunctionEstimator(SurvivalFunctionEstimator):
+    """
+    Covariate-borrowed Kaplan–Meier estimate of the survival function.
+
+    Estimator API of :func:`kaplan_meier_borrowed_estimator`, which augments
+    the Kaplan-Meier estimator with event-time predictions of out-of-trial
+    individuals. See the functional API for details.
+
+    Parameters
+    ----------
+    conf_level : float, optional, default: 0.95
+        The level for a two-sided confidence interval on the survival curves.
+        Unused, because confidence intervals are not implemented for the
+        covariate-borrowed estimator.
+
+    conf_type : None, optional, default: None
+        Must be None; confidence intervals are not implemented for the
+        covariate-borrowed estimator.
+
+    Attributes
+    ----------
+    unique_time_ : ndarray, shape = (n_times + 1,)
+        Unique times with a preceding ``-inf`` entry.
+
+    prob_ : ndarray, shape = (n_times + 1,)
+        Survival probability at each unique time point, preceded by 1.
+
+    n_effective_ : float
+        Effective sample size of the weighted sample underlying the estimate.
+
+    See Also
+    --------
+    sksurv.nonparametric.kaplan_meier_borrowed_estimator
+        Functional API of the covariate-borrowed Kaplan-Meier estimator.
+
+    sksurv.nonparametric.SurvivalFunctionEstimator
+        Estimator API of the covariate-free Kaplan-Meier estimator.
+    """
+
+    def __init__(self, conf_level=0.95, conf_type=None):
+        super().__init__(conf_level=conf_level, conf_type=conf_type)
+
+    def fit(self, y, covariates=None, predictor=None, borrowed_covariates=None, reliability=None):
+        """
+        Estimate survival distribution from training data and borrowed predictions.
+
+        Parameters
+        ----------
+        y : structured array, shape = (n_samples,)
+            A structured array with two fields. The first field is a boolean
+            where ``True`` indicates an event and ``False`` indicates right-censoring.
+            The second field is a float with the time of event or time of censoring.
+
+        covariates : array-like, shape = (n_samples, n_features), optional
+            Covariates of the trial individuals. Required to estimate `reliability`;
+            may be omitted if `reliability` is provided directly.
+
+        predictor : object, optional
+            A fitted event-time predictor exposing a scikit-learn style ``predict``
+            method that returns one predicted event time per sample.
+            The predictor is *not* fitted by this estimator.
+
+        borrowed_covariates : array-like, shape = (n_borrowed, n_features), optional
+            Covariates of out-of-trial individuals whose predicted event times
+            augment the estimate.
+
+        reliability : float, optional
+            Agreement between predicted and observed event times in the range
+            [0.0, 1.0]. If None, reliability is estimated from the concordance
+            between `predictor` predictions on `covariates` and the observed
+            survival times.
+
+        Returns
+        -------
+        object
+            Fitted estimator.
+        """
+        self._validate_params()
+        if self.conf_type is not None:
+            raise NotImplementedError("Confidence intervals of the covariate-borrowed estimator is not implemented.")
+
+        event, time = check_y_survival(y, allow_all_censored=True)
+        unique_time, prob, n_effective = kaplan_meier_borrowed_estimator(
+            event,
+            time,
+            covariates=covariates,
+            predictor=predictor,
+            borrowed_covariates=borrowed_covariates,
+            reliability=reliability,
+        )
+        self.unique_time_ = np.r_[-np.inf, unique_time]
+        self.prob_ = np.r_[1.0, prob]
+        self.n_effective_ = n_effective
+
+        return self
 
 
 class CensoringDistributionEstimator(SurvivalFunctionEstimator):
